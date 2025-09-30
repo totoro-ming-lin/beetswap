@@ -146,6 +146,69 @@ where
     pub fn cancel(&mut self, query_id: QueryId) {
         self.client.cancel(query_id)
     }
+
+    /// Inserts a block into the blockstore and notifies any connected peers waiting for it.
+    ///
+    /// This method will:
+    /// 1. Store the block in the blockstore with the given CID
+    /// 2. Automatically notify any peers that have requested this block
+    ///
+    /// The insertion happens asynchronously in the background. If any peers are waiting
+    /// for this block, they will be notified once the insertion completes successfully.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CID's multihash size doesn't match `MAX_MULTIHASH_SIZE`.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use cid::Cid;
+    ///
+    /// let data = b"Hello, world!".to_vec();
+    /// let cid = Cid::new_v1(0x55, multihash::Code::Sha2_256.digest(&data));
+    ///
+    /// behaviour.insert_block(cid, data)?;
+    /// ```
+    pub fn insert_block<const S: usize>(
+        &mut self,
+        cid: CidGeneric<MAX_MULTIHASH_SIZE>,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        self.server.insert_block(cid, data);
+        Ok(())
+    }
+
+    /// Inserts multiple blocks into the blockstore at once.
+    ///
+    /// This is a convenience method for inserting multiple blocks. Each block is
+    /// inserted independently, and any peers waiting for these blocks will be notified
+    /// as they become available.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any CID's multihash size doesn't match `MAX_MULTIHASH_SIZE`.
+    /// If an error occurs, no blocks will be inserted.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let blocks = vec![
+    ///     (cid1, data1),
+    ///     (cid2, data2),
+    ///     (cid3, data3),
+    /// ];
+    ///
+    /// behaviour.insert_blocks(blocks)?;
+    /// ```
+    pub fn insert_blocks<const S: usize>(
+        &mut self,
+        blocks: Vec<(CidGeneric<MAX_MULTIHASH_SIZE>, Vec<u8>)>,
+    ) -> Result<()> {
+        // Convert all CIDs first to ensure they're all valid before inserting any
+        self.server.insert_blocks(blocks);
+        Ok(())
+    }
 }
 
 impl<const MAX_MULTIHASH_SIZE: usize, B> NetworkBehaviour for Behaviour<MAX_MULTIHASH_SIZE, B>

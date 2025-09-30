@@ -55,11 +55,18 @@ where
 
 enum TaskResult<const S: usize> {
     Get(Arc<PeerId>, Vec<GetCidResult<S>>),
+    Put(PutCidResult<S>),
 }
 
 struct GetCidResult<const S: usize> {
     cid: CidGeneric<S>,
     data: Result<Option<Vec<u8>>, blockstore::Error>,
+}
+
+struct PutCidResult<const S: usize> {
+    cid: CidGeneric<S>,
+    data: Vec<u8>,
+    result: Result<(), blockstore::Error>,
 }
 
 #[derive(Debug, Default)]
@@ -147,6 +154,38 @@ where
             tasks: Default::default(),
             outgoing_queue: Default::default(),
             outgoing_event_queue: Default::default(),
+        }
+    }
+
+    /// Inserts a block into the blockstore and notifies waiting peers.
+    ///
+    /// This method will:
+    /// 1. Store the block in the blockstore with the given CID
+    /// 2. Notify any peers waiting for this block
+    ///
+    /// Returns immediately after scheduling the insert operation.
+    /// The actual insertion happens asynchronously.
+    pub fn insert_block(&mut self, cid: CidGeneric<S>, data: Vec<u8>) {
+        let store = self.store.clone();
+        let data_clone = data.clone();
+
+        self.tasks.push(box_future(async move {
+            let result = store.put_keyed(&cid, &data_clone).await;
+            TaskResult::Put(PutCidResult {
+                cid,
+                data: data_clone,
+                result,
+            })
+        }));
+    }
+
+    /// Inserts multiple blocks into the blockstore.
+    ///
+    /// This is a convenience method for inserting multiple blocks at once.
+    /// Each block is inserted independently.
+    pub fn insert_blocks(&mut self, blocks: Vec<BlockWithCid<S>>) {
+        for (cid, data) in blocks {
+            self.insert_block(cid, data);
         }
     }
 
@@ -278,6 +317,19 @@ where
         }
     }
 
+    fn process_store_put_result(&mut self, result: PutCidResult<S>) {
+        match result.result {
+            Ok(()) => {
+                debug!("Successfully inserted block with CID {}", result.cid);
+                // Make block available to waiting peers
+                self.outgoing_queue.push_back((result.cid, result.data));
+            }
+            Err(e) => {
+                debug!("Failed to insert block with CID {}: {}", result.cid, e);
+            }
+        }
+    }
+
     pub(crate) fn poll(&mut self, cx: &mut Context) -> Poll<ToSwarm<Event, ToHandlerEvent>> {
         loop {
             if let Some(ev) = self.outgoing_event_queue.pop_front() {
@@ -287,6 +339,7 @@ where
             if let Poll::Ready(Some(task_result)) = self.tasks.poll_next_unpin(cx) {
                 match task_result {
                     TaskResult::Get(peer, results) => self.process_store_get_results(peer, results),
+                    TaskResult::Put(result) => self.process_store_put_result(result),
                 }
                 continue;
             }
@@ -568,6 +621,49 @@ mod tests {
                 CidPrefix::from_cid(&cid).to_bytes(),
                 data.as_bytes().to_vec()
             )]
+        );
+    }
+
+    #[tokio::test]
+    async fn insert_block_notifies_waiting_peer() {
+        let data = b"new_block_data";
+        let cid = cid_of_data(data);
+        let message = ServerMessage {
+            wantlist: ProtoWantlist {
+                full: true,
+                entries: vec![Entry {
+                    cancel: false,
+                    priority: 0,
+                    sendDontHave: false,
+                    block: cid.into(),
+                    wantType: WantType::Block,
+                }],
+            },
+        };
+        let peer = PeerId::random();
+
+        let mut server = new_server().await;
+        let _client_connection = server.new_connection_handler(peer);
+        server.process_incoming_message(peer, message);
+
+        // no data yet
+        assert!(poll_fn_once(|cx| server.poll(cx)).await.is_none());
+
+        // Insert block using new API
+        server.insert_block(cid, data.to_vec());
+
+        let ev = poll_fn(|cx| server.poll(cx)).await;
+
+        let ToSwarm::NotifyHandler { peer_id, event, .. } = ev else {
+            panic!("Unexpected event {ev:?}");
+        };
+        assert_eq!(peer_id, peer);
+        let ToHandlerEvent::QueueOutgoingMessages(msgs) = event else {
+            panic!("Invalid handler message type ");
+        };
+        assert_eq!(
+            msgs,
+            vec![(CidPrefix::from_cid(&cid).to_bytes(), data.to_vec())]
         );
     }
 
