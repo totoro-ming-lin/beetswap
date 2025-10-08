@@ -142,9 +142,16 @@ where
         self.client.get(cid)
     }
 
+    pub fn get_from<const S: usize>(&mut self, cid: &CidGeneric<S>, peer: PeerId) -> QueryId {
+        self.client.get_from_peer(cid, peer)
+    }
+
     /// Cancel an ongoing query.
     pub fn cancel(&mut self, query_id: QueryId) {
-        self.client.cancel(query_id)
+        self.client.cancel(query_id, None)
+    }
+    pub fn cancel_peer(&mut self, query_id: QueryId, peer_id: PeerId) {
+        self.client.cancel(query_id, Some(&peer_id))
     }
 
     /// Inserts a block into the blockstore and notifies any connected peers waiting for it.

@@ -165,7 +165,7 @@ where
     ///
     /// Returns immediately after scheduling the insert operation.
     /// The actual insertion happens asynchronously.
-    pub fn insert_block(&mut self, cid: CidGeneric<S>, data: Vec<u8>) {
+    pub(crate) fn insert_block(&mut self, cid: CidGeneric<S>, data: Vec<u8>) {
         let store = self.store.clone();
         let data_clone = data.clone();
 
@@ -183,7 +183,7 @@ where
     ///
     /// This is a convenience method for inserting multiple blocks at once.
     /// Each block is inserted independently.
-    pub fn insert_blocks(&mut self, blocks: Vec<BlockWithCid<S>>) {
+    pub(crate) fn insert_blocks(&mut self, blocks: Vec<BlockWithCid<S>>) {
         for (cid, data) in blocks {
             self.insert_block(cid, data);
         }
@@ -665,6 +665,165 @@ mod tests {
             msgs,
             vec![(CidPrefix::from_cid(&cid).to_bytes(), data.to_vec())]
         );
+    }
+
+    #[tokio::test]
+    async fn insert_multiple_blocks_notifies_waiting_peers() {
+        let data1 = b"block_1";
+        let data2 = b"block_2";
+        let data3 = b"block_3";
+        let cid1 = cid_of_data(data1);
+        let cid2 = cid_of_data(data2);
+        let cid3 = cid_of_data(data3);
+
+        let peer = PeerId::random();
+        let mut server = new_server().await;
+        let _client_connection = server.new_connection_handler(peer);
+
+        // Peer requests all three blocks
+        let message = ServerMessage {
+            wantlist: ProtoWantlist {
+                full: true,
+                entries: vec![
+                    Entry {
+                        cancel: false,
+                        priority: 0,
+                        sendDontHave: false,
+                        block: cid1.into(),
+                        wantType: WantType::Block,
+                    },
+                    Entry {
+                        cancel: false,
+                        priority: 0,
+                        sendDontHave: false,
+                        block: cid2.into(),
+                        wantType: WantType::Block,
+                    },
+                    Entry {
+                        cancel: false,
+                        priority: 0,
+                        sendDontHave: false,
+                        block: cid3.into(),
+                        wantType: WantType::Block,
+                    },
+                ],
+            },
+        };
+        server.process_incoming_message(peer, message);
+
+        // no data yet
+        assert!(poll_fn_once(|cx| server.poll(cx)).await.is_none());
+
+        // Insert all blocks at once
+        server.insert_blocks(vec![
+            (cid1, data1.to_vec()),
+            (cid2, data2.to_vec()),
+            (cid3, data3.to_vec()),
+        ]);
+
+        let ev = poll_fn(|cx| server.poll(cx)).await;
+
+        let ToSwarm::NotifyHandler { peer_id, event, .. } = ev else {
+            panic!("Unexpected event {ev:?}");
+        };
+        assert_eq!(peer_id, peer);
+        let ToHandlerEvent::QueueOutgoingMessages(msgs) = event else {
+            panic!("Invalid handler message type");
+        };
+
+        // Should receive all three blocks
+        assert_eq!(msgs.len(), 3);
+        assert!(msgs.contains(&(CidPrefix::from_cid(&cid1).to_bytes(), data1.to_vec())));
+        assert!(msgs.contains(&(CidPrefix::from_cid(&cid2).to_bytes(), data2.to_vec())));
+        assert!(msgs.contains(&(CidPrefix::from_cid(&cid3).to_bytes(), data3.to_vec())));
+    }
+
+    #[tokio::test]
+    async fn insert_block_persists_to_blockstore() {
+        let data = b"persisted_data";
+        let cid = cid_of_data(data);
+
+        let store = Arc::new(InMemoryBlockstore::<64>::new());
+        let mut server = ServerBehaviour::<64, _>::new(store.clone(), None);
+
+        // Verify block doesn't exist initially
+        assert!(store.get(&cid).await.unwrap().is_none());
+
+        // Insert block
+        server.insert_block(cid, data.to_vec());
+
+        // Poll to process the insertion
+        poll_fn(|cx| match server.poll(cx) {
+            Poll::Ready(_) => Poll::Ready(()),
+            Poll::Pending => Poll::Ready(()),
+        })
+        .await;
+
+        // Verify block was persisted
+        let stored_data = store.get(&cid).await.unwrap();
+        assert_eq!(stored_data, Some(data.to_vec()));
+    }
+
+    #[tokio::test]
+    async fn insert_block_without_waiting_peers() {
+        let data = b"no_waiters";
+        let cid = cid_of_data(data);
+
+        let mut server = new_server().await;
+
+        // Insert block without any peer requesting it
+        server.insert_block(cid, data.to_vec());
+
+        // Should complete without generating events
+        let result = poll_fn_once(|cx| server.poll(cx)).await;
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn insert_block_after_peer_disconnects() {
+        let data = b"late_block";
+        let cid = cid_of_data(data);
+        let peer = PeerId::random();
+
+        let mut server = new_server().await;
+        let _client_connection = server.new_connection_handler(peer);
+
+        // Peer requests block
+        let message = ServerMessage {
+            wantlist: ProtoWantlist {
+                full: true,
+                entries: vec![Entry {
+                    cancel: false,
+                    priority: 0,
+                    sendDontHave: false,
+                    block: cid.into(),
+                    wantType: WantType::Block,
+                }],
+            },
+        };
+        server.process_incoming_message(peer, message);
+
+        // Peer cancels request
+        let cancel_message = ServerMessage {
+            wantlist: ProtoWantlist {
+                full: false,
+                entries: vec![Entry {
+                    cancel: true,
+                    priority: 0,
+                    sendDontHave: false,
+                    block: cid.into(),
+                    wantType: WantType::Block,
+                }],
+            },
+        };
+        server.process_incoming_message(peer, cancel_message);
+
+        // Insert block after cancellation
+        server.insert_block(cid, data.to_vec());
+
+        // Should not notify the peer since they cancelled
+        let result = poll_fn_once(|cx| server.poll(cx)).await;
+        assert!(result.is_none());
     }
 
     async fn new_server() -> ServerBehaviour<64, InMemoryBlockstore<64>> {

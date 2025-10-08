@@ -57,10 +57,15 @@ enum TaskResult<const S: usize> {
         QueryId,
         CidGeneric<S>,
         Result<Option<Vec<u8>>, blockstore::Error>,
+        Option<PeerId>,
     ),
     Set(Result<Vec<(CidGeneric<S>, Vec<u8>)>, blockstore::Error>),
     Cancelled,
 }
+// pub(crate) struct WantlistWithPeer<const S: usize> {
+//     pub inner: Wantlist<S>,
+//     pub peer_id: PeerId,
+// }
 
 #[derive(Debug)]
 pub(crate) struct ClientBehaviour<const S: usize, B>
@@ -70,7 +75,7 @@ where
     store: Arc<B>,
     protocol: StreamProtocol,
     queue: VecDeque<ToSwarm<Event, ToHandlerEvent>>,
-    wantlist: Wantlist<S>,
+    wantlists: FnvHashMap<PeerId, Wantlist<S>>,
     peers: FnvHashMap<PeerId, PeerState<S>>,
     cid_to_queries: FnvHashMap<CidGeneric<S>, SmallVec<[QueryId; 1]>>,
     tasks: FuturesUnordered<BoxFuture<'static, TaskResult<S>>>,
@@ -135,13 +140,13 @@ where
     pub(crate) fn new(config: ClientConfig, store: Arc<B>, protocol_prefix: Option<&str>) -> Self {
         let protocol = stream_protocol(protocol_prefix, "/ipfs/bitswap/1.2.0")
             .expect("prefix checked by beetswap::BehaviourBuilder::protocol_prefix");
-        let set_send_dont_have = config.set_send_dont_have;
+        let _set_send_dont_have = config.set_send_dont_have;
 
         ClientBehaviour {
             store,
             protocol,
             queue: VecDeque::new(),
-            wantlist: Wantlist::new(set_send_dont_have),
+            wantlists: FnvHashMap::default(),
             peers: FnvHashMap::default(),
             cid_to_queries: FnvHashMap::default(),
             tasks: FuturesUnordered::new(),
@@ -208,11 +213,30 @@ where
         self.tasks.push(box_future(async move {
             match Abortable::new(store.get(&cid), reg).await {
                 // ..And continue the procedure in `poll`. Missing CID will be handled there.
-                Ok(res) => TaskResult::Get(query_id, cid, res),
+                Ok(res) => TaskResult::Get(query_id, cid, res, None),
                 Err(_) => TaskResult::Cancelled,
             }
         }));
 
+        self.query_abort_handle.insert(query_id, handle);
+    }
+    fn schedule_store_get_with_peer(
+        &mut self,
+        query_id: QueryId,
+        cid: CidGeneric<S>,
+        peer: Option<PeerId>,
+    ) {
+        let store = self.store.clone();
+        let (handle, reg) = AbortHandle::new_pair();
+
+        // Try to asynchronously get the CID from the store..
+        self.tasks.push(box_future(async move {
+            match Abortable::new(store.get(&cid), reg).await {
+                // ..And continue the procedure in `poll`. Missing CID will be handled there.
+                Ok(res) => TaskResult::Get(query_id, cid, res, peer),
+                Err(_) => TaskResult::Cancelled,
+            }
+        }));
         self.query_abort_handle.insert(query_id, handle);
     }
 
@@ -250,22 +274,61 @@ where
         query_id
     }
 
-    pub(crate) fn cancel(&mut self, query_id: QueryId) {
+    pub(crate) fn get_from_peer<const CS: usize>(
+        &mut self,
+        cid: &CidGeneric<CS>,
+        peer: PeerId,
+    ) -> QueryId {
+        let query_id = self.next_query_id();
+        match convert_cid(cid) {
+            Some(cid) => {
+                // Convert the iterator to a vector to store the peers
+                // Schedule an asynchronous get from the blockstore with the provided peers
+                // The result will be provided from `poll` and if CID is missing `poll`
+                // will query the specific peers first before querying the broader network
+                self.schedule_store_get_with_peer(query_id, cid, Some(peer))
+            }
+            None => {
+                self.queue
+                    .push_back(ToSwarm::GenerateEvent(Event::GetQueryError {
+                        query_id,
+                        error: Error::InvalidMultihashSize,
+                    }));
+            }
+        }
+        query_id
+    }
+
+    pub(crate) fn cancel(&mut self, query_id: QueryId, peer_id: Option<&PeerId>) {
+        // Abort the query task if active
         if let Some(abort_handle) = self.query_abort_handle.remove(&query_id) {
             abort_handle.abort();
         }
 
+        // Find which CID(s) this query was attached to
         for (cid, queries) in self.cid_to_queries.iter_mut() {
             if let Some(pos) = queries.iter().position(|id| *id == query_id) {
                 queries.swap_remove(pos);
 
-                // If CID doesn't have any other queries requesting it, remove it completely.
-                // Cancel message will be send to the servers from `poll`.
+                // If this was the last query for this CID, remove CID completely
                 if queries.is_empty() {
-                    // Cancelling message will be generated from `poll` method
-                    let cid = cid.to_owned();
+                    let cid = cid.clone();
                     self.cid_to_queries.remove(&cid);
-                    self.wantlist.remove(&cid);
+
+                    match peer_id {
+                        // ✅ If we know the peer, remove CID only from that peer's wantlist
+                        Some(pid) => {
+                            if let Some(wantlist) = self.wantlists.get_mut(pid) {
+                                wantlist.remove(&cid);
+                            }
+                        }
+                        // ✅ If peer ID is not known, search all wantlists and remove CID from each
+                        None => {
+                            for wantlist in self.wantlists.values_mut() {
+                                wantlist.remove(&cid);
+                            }
+                        }
+                    }
                 }
 
                 break;
@@ -291,9 +354,11 @@ where
         // TODO: If someone sends a huge message, the executor will block! We need to
         // truncate the data, maybe even in the `message::Codec` level
         for (cid, block) in msg.blocks {
-            if !self.wantlist.remove(&cid) {
-                debug_assert!(!self.cid_to_queries.contains_key(&cid));
-                continue;
+            if let Some(wantlist) = self.wantlists.get_mut(&peer) {
+                if !wantlist.remove(&cid) {
+                    debug_assert!(!self.cid_to_queries.contains_key(&cid));
+                    continue;
+                }
             }
 
             peer_state.wantlist.got_block(&cid);
@@ -369,12 +434,19 @@ where
             };
 
             let wantlist = if state.send_full {
-                state.wantlist.generate_proto_full(&self.wantlist)
+                if let Some(peer_wantlist) = self.wantlists.get(peer) {
+                    state.wantlist.generate_proto_full(peer_wantlist)
+                } else {
+                    // No wantlist exists for this peer yet; pass empty/default
+                    state.wantlist.generate_proto_full(&Wantlist::new(true))
+                }
             } else {
-                // NOTE: `generate_proto_update` alters the internal state of `WantlistState`
-                // each time it is called. So after calling it, any error should be recovered
-                // with `send_full`, even if the error happens before any byte leaves the wire.
-                state.wantlist.generate_proto_update(&self.wantlist)
+                if let Some(peer_wantlist) = self.wantlists.get(peer) {
+                    state.wantlist.generate_proto_update(peer_wantlist)
+                } else {
+                    // No wantlist exists for this peer yet; pass empty/default
+                    state.wantlist.generate_proto_update(&Wantlist::new(true))
+                }
             };
 
             // Allow empty entries to be sent when send_full flag is set.
@@ -425,7 +497,7 @@ where
             if let Poll::Ready(Some(task_result)) = self.tasks.poll_next_unpin(cx) {
                 match task_result {
                     // Blockstore already has the data so return them to the user
-                    TaskResult::Get(query_id, _, Ok(Some(data))) => {
+                    TaskResult::Get(query_id, _, Ok(Some(data)), _) => {
                         return Poll::Ready(ToSwarm::GenerateEvent(Event::GetQueryResponse {
                             query_id,
                             data: data.clone(),
@@ -435,13 +507,29 @@ where
                     // If blockstore doesn't have the data, add CID in the wantlist.
                     //
                     // Connection handlers will be informed via `update_handlers` about the new items in wantlist.
-                    TaskResult::Get(query_id, cid, Ok(None)) => {
-                        self.wantlist.insert(cid);
+                    TaskResult::Get(query_id, cid, Ok(None), peer) => {
+                        match peer {
+                            Some(peer_id) => {
+                                // Insert into the wantlist for this specific peer
+                                self.wantlists
+                                    .entry(peer_id)
+                                    .or_insert_with(|| Wantlist::new(true))
+                                    .insert(cid);
+                            }
+                            None => {
+                                // No peer specified: insert into all existing wantlists
+                                for wantlist in self.wantlists.values_mut() {
+                                    wantlist.insert(cid);
+                                }
+                            }
+                        }
+
+                        // Track which queries requested this CID
                         self.cid_to_queries.entry(cid).or_default().push(query_id);
                     }
 
                     // Blockstore error
-                    TaskResult::Get(query_id, _, Err(e)) => {
+                    TaskResult::Get(query_id, _, Err(e), _) => {
                         return Poll::Ready(ToSwarm::GenerateEvent(Event::GetQueryError {
                             query_id,
                             error: e.into(),
